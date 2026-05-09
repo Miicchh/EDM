@@ -1,0 +1,235 @@
+---
+title: "XAI3"
+author: "Carla Jimenez Argudo y Michele Romero Calero"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  word_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+set.seed(123)
+```
+
+```{r}
+library(dplyr)
+library(ggplot2)
+library(randomForest)
+```
+
+# Introduction
+
+This report applies Partial Dependence Plots (PDPs) as a model-agnostic method. The idea is to keep a trained model fixed, replace the value of one or two selected features by a grid of values, predict with the modified data and average the predictions over the remaining features.
+
+# 1. One-dimensional PDP: bike rentals
+
+## Data preparation
+
+```{r}
+day <- read.csv("day.csv")
+
+day$spring <- ifelse(day$season == 2, 1, 0)
+day$summer <- ifelse(day$season == 3, 1, 0)
+day$fall <- ifelse(day$season == 4, 1, 0)
+
+day$MISTY <- ifelse(day$weathersit == 2, 1, 0)
+day$RAIN <- ifelse(day$weathersit %in% c(3, 4), 1, 0)
+
+day$temp_real <- day$temp * (39 - (-8)) + (-8)
+day$hum_real <- day$hum * 100
+day$windspeed_real <- day$windspeed * 67
+
+day$days_since_2011 <- as.numeric(as.Date(day$dteday) - as.Date("2011-01-01"))
+
+bike <- day %>%
+  select(cnt, workingday, holiday, spring, summer, fall, MISTY, RAIN,
+         temp_real, hum_real, windspeed_real, days_since_2011)
+```
+
+## Random Forest model
+
+```{r}
+bike_rf <- randomForest(
+  cnt ~ .,
+  data = bike,
+  ntree = 300,
+  nodesize = 3
+)
+
+bike_x <- bike %>% select(-cnt)
+```
+
+## One-dimensional PDP
+
+The function below follows the definition from class. For every value X in the grid, it copies the original data, fixes the selected feature to X in all rows, predicts with the already fitted model and stores the mean prediction.
+
+```{r}
+make_pdp_1d <- function(model, data, feature_name, grid_size = 40) {
+  grid <- seq(
+    min(data[[feature_name]], na.rm = TRUE),
+    max(data[[feature_name]], na.rm = TRUE),
+    length.out = grid_size
+  )
+
+  pdp <- lapply(grid, function(x_s) {
+    data_fixed <- data
+    data_fixed[[feature_name]] <- x_s
+
+    data.frame(
+      feature = feature_name,
+      value = x_s,
+      prediction = mean(predict(model, newdata = data_fixed))
+    )
+  })
+
+  bind_rows(pdp)
+}
+```
+
+```{r, fig.width=10, fig.height=7}
+pdp_bike <- bind_rows(
+  make_pdp_1d(bike_rf, bike_x, "days_since_2011"),
+  make_pdp_1d(bike_rf, bike_x, "temp_real"),
+  make_pdp_1d(bike_rf, bike_x, "hum_real"),
+  make_pdp_1d(bike_rf, bike_x, "windspeed_real")
+)
+
+ggplot(pdp_bike, aes(x = value, y = prediction)) +
+  geom_line(linewidth = 1, color = "darkred") +
+  facet_wrap(~ feature, scales = "free_x") +
+  labs(
+    title = "One-dimensional PDP: bike rentals",
+    x = "Feature value",
+    y = "Average predicted bike rentals"
+  ) +
+  theme_minimal()
+```
+
+## Answer
+
+Days since 2011 increases the predicted bike count, so the model learned that rentals were higher later in the period. Temperature also has a strong positive effect, where cold days have low predictions and warmer days have higher predictions. Humidity has a negative effect when it becomes high. Wind speed also reduces the predicted rentals, but its effect is weaker than temperature and time.
+
+
+# 2. Two-dimensional PDP: temperature and humidity
+
+The 2D PDP applies the same definition, but now X is a pair of features: temperature and humidity.
+
+```{r}
+bike_sample <- bike_x %>%
+  slice_sample(n = min(500, nrow(bike_x)))
+
+make_pdp_2d <- function(model, data, feature_1, feature_2, grid_size = 30) {
+  grid_1 <- seq(
+    min(data[[feature_1]], na.rm = TRUE),
+    max(data[[feature_1]], na.rm = TRUE),
+    length.out = grid_size)
+
+  grid_2 <- seq(
+    min(data[[feature_2]], na.rm = TRUE),
+    max(data[[feature_2]], na.rm = TRUE),
+    length.out = grid_size)
+
+  pdp_grid <- expand.grid(
+    value_1 = grid_1,
+    value_2 = grid_2)
+
+  pdp_grid$prediction <- apply(pdp_grid, 1, function(row_values) {
+    data_fixed <- data
+    data_fixed[[feature_1]] <- as.numeric(row_values["value_1"])
+    data_fixed[[feature_2]] <- as.numeric(row_values["value_2"])
+    mean(predict(model, newdata = data_fixed))
+  })
+
+  names(pdp_grid)[1:2] <- c(feature_1, feature_2)
+  pdp_grid
+}
+
+pdp_temp_hum <- make_pdp_2d(
+  model = bike_rf,
+  data = bike_sample,
+  feature_1 = "temp_real",
+  feature_2 = "hum_real",
+  grid_size = 30)
+
+temp_grid <- sort(unique(pdp_temp_hum$temp_real))
+hum_grid <- sort(unique(pdp_temp_hum$hum_real))
+tile_width <- diff(temp_grid)[1]
+tile_height <- diff(hum_grid)[1]
+```
+
+```{r, fig.width=9, fig.height=7}
+ggplot(pdp_temp_hum, aes(x = temp_real, y = hum_real, fill = prediction)) +
+  geom_tile(width = tile_width, height = tile_height) +
+  geom_density_2d(
+    data = bike_sample,
+    aes(x = temp_real, y = hum_real),
+    inherit.aes = FALSE,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  labs(
+    title = "2D PDP: temperature and humidity",
+    x = "Temperature",
+    y = "Humidity",
+    fill = "Average predicted rentals"
+  ) +
+  theme_minimal()
+```
+
+## Answer
+
+The highest predicted number of rentals appears with warm temperatures and low humidity, and cold temperatures give low predictions. Very high humidity reduces the prediction, even when the temperature is not very low.
+
+The black density lines are important because they show where the real data are concentrated. The PDP should be interpreted more carefully in areas with low density, because those combinations of temperature and humidity are rare in the dataset.
+
+# 3. PDP for house prices
+
+## Data and Random Forest model
+
+```{r}
+house <- read.csv("kc_house_data.csv")
+
+house_df <- house %>%
+  select(price, bedrooms, bathrooms, sqft_living, sqft_lot, floors, yr_built) %>%
+  na.omit()
+
+house_rf <- randomForest(
+  price ~ .,
+  data = house_df,
+  ntree = 300,
+  nodesize = 5)
+
+house_x <- house_df %>% select(-price)
+```
+
+## House price PDPs
+
+The house database is larger, so I take a random sample before generating the PDP values.
+
+```{r, fig.width=10, fig.height=7}
+house_sample <- house_x %>%
+  slice_sample(n = min(3000, nrow(house_x)))
+
+pdp_house <- bind_rows(
+  make_pdp_1d(house_rf, house_sample, "bedrooms"),
+  make_pdp_1d(house_rf, house_sample, "bathrooms"),
+  make_pdp_1d(house_rf, house_sample, "sqft_living"),
+  make_pdp_1d(house_rf, house_sample, "sqft_lot"),
+  make_pdp_1d(house_rf, house_sample, "floors"),
+  make_pdp_1d(house_rf, house_sample, "yr_built"))
+
+ggplot(pdp_house, aes(x = value, y = prediction)) +
+  geom_line(linewidth = 1, color = "darkred") +
+  facet_wrap(~ feature, scales = "free_x") +
+  labs(
+    title = "One-dimensional PDP: house price",
+    x = "Feature value",
+    y = "Average predicted price") +
+  theme_minimal()
+```
+
+## Answer
+
+`sqft_living` has the biggest positive effect, where having larger living areas increases the predicted price. `bathrooms` also increases the prediction; however, this is probably partly because houses with more bathrooms are usually larger. `bedrooms` is weaker and less stable, where more bedrooms do not automatically mean a higher predicted price once living area is already included. `floors` has a smaller effect than `sqft_living` and `bathrooms`.
